@@ -2,13 +2,17 @@
 
 It is a simple program to change wallpapers based on the system time.
 
-To run this, you will need to host local server. then open the index.html page on the browser or any wallpaper app/software like wallpaper engine or lively wallpaper or rainmeter.
+To run this, you will need to host local server.\
+For example, I use `python -m http.server 8000 --bind 127.0.0.1` \
+> __NOTE :__ `--bind 127.0.0.1` (_or any local address to keep the connection local, accessible only to device only_) is important if your system is connected to internet or WiFi. (why take any risk)
+
+then open the `index.html` page on the browser or any wallpaper app/software like wallpaper engine or lively wallpaper or rainmeter.
 
 The file structure is like this :
 ```
-project/
+project
 │
-├── videos/
+├── videos
 │   ├── 001_vid_morning.mp4
 │   ├── 002_vid_noon.mp4
 │   ├── 003_vid_evening.mp4
