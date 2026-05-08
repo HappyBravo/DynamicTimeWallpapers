@@ -1,0 +1,51 @@
+{
+    "videoFolder": "./videos",
+    "dayStart": "06:30",
+    "defaultFit": "cover",
+    "fadeDuration": 2000,
+    "updateIntervalMs": 3000,
+    "videos": [
+        {
+            "sequence": 1,
+            "file": "001_vid_morning_evening.mp4",
+            "title": "morning_evening",
+            "durationMinutes": 240,
+            "fit": "cover"
+        },
+        {
+            "sequence": 2,
+            "file": "002_vid_noon.mp4",
+            "title": "noon",
+            "durationMinutes": 240,
+            "fit": "cover"
+        },
+        {
+            "sequence": 3,
+            "file": "003_vid_noon2.mp4",
+            "title": "noon2",
+            "durationMinutes": 240,
+            "fit": "cover"
+        },
+        {
+            "sequence": 4,
+            "file": "004_vid_morning_evening.mp4",
+            "title": "morning_evening",
+            "durationMinutes": 240,
+            "fit": "cover"
+        },
+        {
+            "sequence": 5,
+            "file": "005_vid_night.mp4",
+            "title": "night",
+            "durationMinutes": 240,
+            "fit": "cover"
+        },
+        {
+            "sequence": 6,
+            "file": "006_vid_night.mp4",
+            "title": "night",
+            "durationMinutes": 240,
+            "fit": "cover"
+        }
+    ]
+}

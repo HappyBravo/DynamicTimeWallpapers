@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dynamic Time Video Wall</title>
+
+  <style>
+    /* Reset margins and enforce an absolute fullscreen layout with no scrollbars */
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: black;
+    }
+
+    /* Fixed container bounding box for the videos */
+    #container {
+      position: fixed;
+      inset: 0;
+      overflow: hidden;
+      background: black;
+    }
+
+    /* 
+     * Base styles for the dual-video buffering system.
+     * Includes GPU Hardware Acceleration (will-change, transform) to prevent screen tearing during crossfades.
+     */
+    video {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      opacity: 0;
+      transition-property: opacity;
+      transition-timing-function: linear;
+      background: black;
+      will-change: opacity;
+      transform: translateZ(0); 
+      backface-visibility: hidden;
+    }
+
+    /* The currently playing video sits on top */
+    video.active {
+      opacity: 1;
+      z-index: 2;
+    }
+
+    /* The buffering video sits hidden underneath */
+    video.inactive {
+      opacity: 0;
+      z-index: 1;
+    }
+
+    /* Diagnostic Overlay styling for the debug panel */
+    #debug {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      z-index: 999;
+      color: white;
+      background: rgba(0, 0, 0, 0.85);
+      padding: 15px;
+      border-radius: 8px;
+      font-family: monospace;
+      line-height: 1.6;
+      display: none;
+      pointer-events: none;
+      border: 1px solid #333;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div id="container">
+    <video id="videoA" class="active" autoplay muted loop playsinline preload="auto"></video>
+    <video id="videoB" class="inactive" autoplay muted loop playsinline preload="auto"></video>
+  </div>
+
+  <div id="debug"></div>
+
+  <script>
+    // const DEBUG = true;
+    const DEBUG = false; 
+
+    // DOM Elements
+    const debug = document.getElementById("debug");
+    const videoA = document.getElementById("videoA");
+    const videoB = document.getElementById("videoB");
+
+    if (DEBUG) debug.style.display = "block";
+
+    // Global State Tracking
+    let activeVideo = videoA;
+    let inactiveVideo = videoB;
+    let config = null;
+    let schedule = [];
+    let currentFile = null;
+    let isTransitioning = false;
+    
+    // Render Loop & Sync State
+    let currentVideoIndex = -1;
+    let activeMeta = null;
+    let nextMeta = null;
+    let clockOffset = 0;
+
+    // ==========================================
+    // BROWSER ENGINE DETECTION
+    // ==========================================
+
+    /**
+     * CHAT DISCUSSION SUMMARY: Engine Optimization
+     * Detects if the browser uses the V8 engine (Chrome, Edge, Brave, Kiosks).
+     * If true, we must use the network-ping bypass. If false (Firefox/Safari), 
+     * we save CPU by using standard timers since their clocks sync natively.
+     */
+    const isV8Engine = (
+      (navigator.userAgentData && navigator.userAgentData.brands.some(b => b.brand.includes('Chromium'))) || 
+      !!window.chrome || 
+      /Chrome|CriOS/.test(navigator.userAgent)
+    );
+
+    // ==========================================
+    // TIME & SCHEDULING LOGIC
+    // ==========================================
+
+    /**
+     * V8-Only: Fetches true OS time via local network headers to bypass Chrome's cache.
+     */
+    async function syncTrueTime() {
+      if (!isV8Engine) return; // Skip entirely for non-Chromium browsers
+      try {
+        const response = await fetch(`./schedule.json?t=${performance.now()}`, { method: 'HEAD', cache: 'no-store' });
+        const serverDateStr = response.headers.get('Date');
+        if (serverDateStr) {
+          clockOffset = new Date(serverDateStr).getTime() - Date.now(); 
+        }
+      } catch (err) {
+        console.warn("Server ping failed. Relying on local clock.");
+      }
+    }
+
+    // Helper: Converts "HH:MM" string formats into total minutes from midnight
+    function timeToMinutes(timeStr) {
+      const [h, m] = timeStr.split(":").map(Number);
+      return h * 60 + m;
+    }
+
+    /**
+     * Returns the current time in continuous minutes, adjusted by the server offset if in V8 mode.
+     */
+    function getCurrentTimeFloat() {
+      const trueNow = new Date(Date.now() + clockOffset);
+      return (trueNow.getHours() * 60) + trueNow.getMinutes() + (trueNow.getSeconds() / 60) + (trueNow.getMilliseconds() / 60000);
+    }
+
+    // Maps the parsed JSON durations into a continuous 24-hour mathematical timeline
+    function calculateSchedule(videos, dayStart) {
+      const schedule = [];
+      let accumulated = 0;
+      const dayStartMinutes = timeToMinutes(dayStart);
+
+      for (const video of videos) {
+        const start = (dayStartMinutes + accumulated) % (24 * 60);
+        const end = (start + video.durationMinutes) % (24 * 60);
+        schedule.push({ ...video, startMinutes: start, endMinutes: end });
+        accumulated += video.durationMinutes;
+      }
+      return schedule;
+    }
+
+    // Finds which video slot active belongs to the current time of day
+    function getCurrentVideoData(schedule) {
+      const current = getCurrentTimeFloat();
+      for (let i = 0; i < schedule.length; i++) {
+        const item = schedule[i];
+        if (item.startMinutes < item.endMinutes) {
+          if (current >= item.startMinutes && current < item.endMinutes) return { index: i, video: item };
+        } else {
+          if (current >= item.startMinutes || current < item.endMinutes) return { index: i, video: item };
+        }
+      }
+      return { index: 0, video: schedule[0] };
+    }
+
+    // ==========================================
+    // VIDEO PLAYBACK & TRANSITION LOGIC
+    // ==========================================
+
+    /**
+     * Silently assigns the source to the hidden video player before it needs to play to prevent stutters.
+     */
+    function preloadVideo(videoItem) {
+      const nextPath = `${config.videoFolder}/${videoItem.file}`;
+      if (!inactiveVideo.src.endsWith(nextPath)) {
+        inactiveVideo.src = nextPath;
+        inactiveVideo.style.objectFit = videoItem.fit || config.defaultFit || "cover";
+        inactiveVideo.load(); 
+      }
+    }
+
+    /**
+     * Executes the smooth CSS crossfade, swaps z-indexes, and runs aggressive memory cleanup.
+     */
+    async function switchVideo(videoItem) {
+      const nextPath = `${config.videoFolder}/${videoItem.file}`;
+      if (nextPath === currentFile || isTransitioning) return;
+
+      isTransitioning = true;
+      currentFile = nextPath;
+
+      if (!inactiveVideo.src.endsWith(nextPath)) {
+        inactiveVideo.src = nextPath;
+        inactiveVideo.style.objectFit = videoItem.fit || config.defaultFit || "cover";
+        inactiveVideo.load();
+      }
+
+      inactiveVideo.currentTime = 0;
+
+      try {
+        await inactiveVideo.play();
+      } catch (err) {
+        console.error("Playback failed:", err);
+        isTransitioning = false;
+        return;
+      }
+
+      inactiveVideo.classList.add("active");
+      inactiveVideo.classList.remove("inactive");
+      activeVideo.classList.remove("active");
+      activeVideo.classList.add("inactive");
+
+      const oldVideo = activeVideo;
+      [activeVideo, inactiveVideo] = [inactiveVideo, activeVideo];
+
+      setTimeout(() => {
+        isTransitioning = false;
+        oldVideo.pause();
+        oldVideo.removeAttribute('src');
+        oldVideo.load();
+      }, config.fadeDuration || 1500);
+    }
+
+    // Grabs the correct video from the schedule and triggers the switch
+    function syncTimeline() {
+      if (!schedule.length) return;
+      const { index, video: currentVideo } = getCurrentVideoData(schedule);
+      currentVideoIndex = index;
+      activeMeta = currentVideo;
+      nextMeta = schedule[(index + 1) % schedule.length];
+
+      if (currentFile !== `${config.videoFolder}/${currentVideo.file}`) {
+        switchVideo(currentVideo);
+      }
+    }
+
+    // ==========================================
+    // HYBRID ENGINE LOOPS
+    // ==========================================
+
+    /**
+     * Shared logic for both engines: Preloads next video and updates debug UI.
+     */
+    function runSharedFrameLogic() {
+      if (!activeMeta || !nextMeta) return;
+
+      const currentMins = getCurrentTimeFloat();
+      let diffMins = activeMeta.endMinutes - currentMins;
+      if (diffMins < 0) diffMins += (24 * 60);
+      
+      // Preload 10 seconds before end
+      if (diffMins * 60 < 10) preloadVideo(nextMeta);
+
+      if (DEBUG) {
+        const secondsLeft = Math.max(0, Math.floor(diffMins * 60));
+        const displayTime = new Date(Date.now() + clockOffset).toLocaleTimeString();
+        const modeColor = isV8Engine ? "#f87171" : "#60a5fa"; // Red for V8 Override, Blue for Standard
+        const modeText = isV8Engine ? `V8 Network Bypass Active (Offset: ${clockOffset}ms)` : "Standard Engine (Native OS Sync)";
+
+        debug.innerHTML = `
+          <div style="color: #4ade80; font-size: 1.1em;">Next Transition: ~${secondsLeft}s</div>
+          <hr style="border-color: #444; margin: 10px 0;">
+          <div>Playing: <b style="color: white;">${activeMeta.file}</b></div>
+          <div>Next Up: <span style="color: #9ca3af">${nextMeta.file}</span></div>
+          <div>Day Start: ${config.dayStart}</div>
+          <div>Fit: ${activeMeta.fit || "cover (default)"}</div>
+          <div>Update Interval: ${config.updateIntervalMs} ms</div>
+          <div style="margin-top: 12px; color: #fbbf24;">OS Time: ${displayTime}</div>
+          <div style="font-size: 0.8em; color: ${modeColor}; margin-top: 4px;">Engine Mode: ${modeText}</div>
+        `;
+      }
+    }
+
+    /**
+     * ENGINE A: V8 Chromium Override
+     * Uses requestAnimationFrame and HTTP pings to bypass the frozen Date cache.
+     */
+    function startV8Loop() {
+      let lastServerPing = performance.now();
+      
+      function tick() {
+        const currentPerfNow = performance.now();
+        if (currentPerfNow - lastServerPing > config.updateIntervalMs) {
+          syncTrueTime();
+          lastServerPing = currentPerfNow;
+        }
+
+        if (!isTransitioning) {
+          const { index } = getCurrentVideoData(schedule);
+          if (currentVideoIndex !== -1 && index !== currentVideoIndex) syncTimeline();
+        }
+
+        runSharedFrameLogic();
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    }
+
+    /**
+     * ENGINE B: Standard High-Efficiency Loop
+     * Uses standard setInterval for Firefox/Safari to save CPU resources.
+     */
+    function startStandardLoop() {
+      setInterval(() => {
+        if (!isTransitioning) {
+          const { index } = getCurrentVideoData(schedule);
+          if (currentVideoIndex !== -1 && index !== currentVideoIndex) syncTimeline();
+        }
+        runSharedFrameLogic();
+      }, config.updateIntervalMs || 1000);
+    }
+
+    // ==========================================
+    // INITIALIZATION
+    // ==========================================
+
+    async function loadConfig() {
+      try {
+        const response = await fetch("./schedule.json");
+        config = await response.json();
+
+        document.querySelectorAll("video").forEach(video => {
+          video.style.transitionDuration = `${config.fadeDuration || 1500}ms`;
+        });
+
+        schedule = calculateSchedule(config.videos, config.dayStart || "00:00");
+
+        if (isV8Engine) {
+          await syncTrueTime();
+          syncTimeline();
+          startV8Loop();
+        } else {
+          syncTimeline();
+          startStandardLoop();
+        }
+
+      } catch (err) {
+        console.error("Config load failed. Retrying in 10s...", err);
+        setTimeout(loadConfig, 10000); 
+      }
+    }
+
+    // Ensure the timeline resyncs if the browser suspends background tabs
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        isV8Engine ? syncTrueTime().then(() => syncTimeline()) : syncTimeline();
+      }
+    });
+
+    loadConfig();
+  </script>
+</body>
+</html>
